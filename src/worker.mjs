@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { tools } from './cli.mjs'
 import { connect } from './roam.mjs'
+import { offerSignIn } from './sign-in.mjs'
 
 export function isSession(address, origin, id) {
   try {
@@ -48,18 +49,37 @@ export async function openSession(orca, fresh, progress, getTools = tools, getSe
     try {
       await cli(['tab', 'switch', ...scope, '--page', match.browserPageId, '--focus'])
       if (match.loadError) await cli(['reload', ...scope, '--page', match.browserPageId, '--expect-url', match.url])
-      return
+      return { cli, server, page: match.browserPageId, url: match.url }
     } catch (error) {
       if (error.code !== 'browser_tab_not_found') throw error
     }
   }
-  await cli(['tab', 'create', ...scope, '--url', url, '--focus'])
+  const { browserPageId: page } = await cli(['tab', 'create', ...scope, '--url', url, '--focus'])
+  return { cli, server, page, url }
 }
 
 export function register(orca, open = openSession) {
   const status = (text, tone, tooltip) => orca.host.call('statusBar.update', {
     id: 'roam', text: 'π ' + text, tone, tooltip: tooltip.slice(0, 256)
   })
+  // Leave the palette and other workspaces usable while the person decides.
+  const signingIn = new Set()
+  let currentPage
+  async function checkSignIn({ cli, server, page, url }) {
+    if (!page || signingIn.has(page)) return
+    signingIn.add(page)
+    try {
+      const result = await offerSignIn(cli, server, page, url)
+      if (currentPage !== page) return
+      if (result === 'failed') {
+        await status('Error', 'danger', 'Sign-in failed. Retry Alt+P or open a fresh pi-roam login --link in this Orca profile.')
+      } else if (result === 'cancel' || result === 'unavailable') {
+        await status('Pi Roam', 'neutral', 'If signed out, press Alt+P to retry or open a pi-roam login --link in this profile.')
+      }
+    } finally {
+      signingIn.delete(page)
+    }
+  }
   let pending
   for (const command of ['open', 'new']) {
     orca.commands.register(command, () => {
@@ -68,8 +88,10 @@ export function register(orca, open = openSession) {
       pending = (async () => {
         try {
           await progress('Opening')
-          await open(orca, command === 'new', progress)
-          await status('Pi Roam', 'success', 'Opened · If signed out, run pi-roam login --link and paste the link in Orca’s browser.')
+          const tab = await open(orca, command === 'new', progress)
+          currentPage = tab?.page
+          await status('Pi Roam', 'success', 'Open Pi Roam here (Alt+P) · New session (Alt+Shift+P)')
+          if (tab) void checkSignIn(tab).catch(() => {})
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Could not open Pi Roam'
           await status('Error', 'danger', message)

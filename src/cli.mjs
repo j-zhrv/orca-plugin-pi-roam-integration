@@ -45,15 +45,21 @@ export function windowsCommand(file, args) {
   }).join(' ') + '"'
 }
 
-async function invoke(file, args) {
+async function invoke(file, args, stdin) {
   const batch = windows && /\.cmd$/i.test(file)
   const command = batch ? join(process.env.SystemRoot, 'System32', 'cmd.exe') : file
   const argv = batch ? ['/d', '/v:off', '/s', '/c', windowsCommand(file, args)] : args
   try {
-    const { stdout } = await execute(command, argv, {
+    const execution = execute(command, argv, {
       cwd: homedir(), timeout: 90000, maxBuffer: 4194304,
       windowsHide: true, windowsVerbatimArguments: batch, encoding: 'utf8'
     })
+    if (stdin !== undefined) {
+      // A closed pipe also fails the CLI call. Do not surface the payload on errors.
+      execution.child.stdin.on('error', () => {})
+      execution.child.stdin.end(stdin)
+    }
+    const { stdout } = await execution
     return stdout
   } catch (error) {
     // Orca reports structured errors on stdout. Never log child output: Pi can print a sign-in link.
@@ -72,8 +78,11 @@ export async function tools() {
   const pi = await executable('pi-roam', process.env.PI_ROAM_CLI)
   return {
     pi: args => invoke(pi, args),
-    async orca(args) {
-      const text = await invoke(cli, [...args, '--json'])
+    async orca(args, stdin) {
+      if (stdin !== undefined && !(args[0] === 'fill' && args.includes('--value-stdin'))) {
+        throw new Error('Orca input requires fill --value-stdin.')
+      }
+      const text = await invoke(cli, [...args, '--environment', 'local', '--json'], stdin)
       let reply
       try { reply = JSON.parse(text) }
       catch { throw new Error('Invalid Orca CLI response. Check the CLI version.') }

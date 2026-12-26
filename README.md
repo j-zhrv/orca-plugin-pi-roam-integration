@@ -16,12 +16,15 @@ You need [Orca Desktop](https://orca.dev/docs) 1.4.300 or later with its CLI and
 3. Review the local plugin grants. To approve, run the exact command Orca returns in `error.data.command`. The fingerprint identifies these files and permissions. If plugins are off, enable them in **Settings → Plugins** first.
 4. Select a local worktree or folder and click **π Pi Roam**. The first launch may take a minute. The status bar reports progress or shows an error with details on hover.
 
-**First browser sign-in.** Orca has its own browser profiles. If the tab says **Signed out**, run `pi-roam login --link` in a local terminal. Paste the one-time link into the address bar of the Orca browser tab. After signing in, press Alt+P again to return to your session. Treat this as an owner link and keep it private. If the profile changes, sign in there too. Choose a model in Pi Roam before chatting.
+**First browser sign-in.** Orca uses its own browser profiles. If the Pi tab is signed out, choose **Sign in and open session** to give this profile **owner access** to your local Pi Roam. Only do this in a personal profile. Pi signs you in and the plugin returns to the same conversation. Choose a model in Pi Roam before chatting.
+
+Cancel or press Escape to keep the profile signed out. The prompt closes after one minute. Press Alt+P to try again. If you only see **Signed out**, run `pi-roam login --link` in a local terminal, open that private link in the same Orca browser profile and press Alt+P.
 
 ## What gets installed
 
 - Orca runs a trusted Node worker with your OS user's access. It requests `workspace:read` and `storage:own`, uses the local Orca CLI to manage browser tabs and the Pi Roam CLI to locate the default Pi. The worker starts a stopped server on loopback. Existing servers keep their configuration.
 - On first use, the worker installs the bundled **local.orca** server plugin using `pi-roam plugin install <bundled-folder> --yes`. This loads local code with the Pi server's privileges. It adds one command to the owner's existing local control channel. It opens no HTTP endpoint. It respects an explicitly disabled companion.
+- On a signed-out Pi session page the worker uses the local Orca browser CLI to show a confirmation. Only after confirmation does it request a single-use owner link from Pi. This invalidates any previously unused owner link. The worker passes it through standard input to a temporary password field in that same tab, pinned to its exact loopback URL. Pi handles sign-in and keeps the browser session in this profile.
 - The worker stores only the session ID under a key derived from the Orca workspace ID and absolute path. It saves no credentials, sends no prompts and enables no remote access. The session itself lives in Pi Roam. A private session starts in **This device**. The folder is the initial working directory, not a filesystem sandbox.
 - If the saved conversation is gone or archived, Open creates a new one. If you change the folder or switch conversations inside Pi Roam, Open still follows the last session ID created by the plugin. Use New Session to start again at the Orca workspace root.
 

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { windowsChannel } from '../src/channel.mjs'
 import { windowsCommand } from '../src/cli.mjs'
 import { connect } from '../src/roam.mjs'
+import { offerSignIn } from '../src/sign-in.mjs'
 import { openSession, register, isSession } from '../src/worker.mjs'
 
 const origin = 'http://127.0.0.1:37856'
@@ -193,4 +194,87 @@ test('a failed tab launch retains the session id for a safe retry', async () => 
   await f.open()
   assert.equal(f.sessions.length,0)
   assert.ok(f.tabs[0].url.includes('/saved?'))
+})
+
+const sessionUrl = origin + '/at/w/session-id?app=pi.coding.app'
+
+test('only an owner link for the connected loopback server is accepted', async () => {
+  const token = 'a'.repeat(43)
+  const good = origin + '/_pi-roam/sign-in/owner/#' + token
+  for (const value of [good, good + '?extra', good + '/extra', good.replace('37856', '37857'),
+    good.replace('127.0.0.1', 'example.org'), good.replace('owner', 'invite'), null]) {
+    const server = await connect(async () => '{"data":"test"}', () => {}, async (_, message) => {
+      if (message.kind === 'status') return { kind:'running', port:37856 }
+      assert.deepEqual(message, { kind:'command', name:'owner-link' })
+      return { kind:'answer', value }
+    })
+    if (value === good) assert.equal(await server.ownerLink(), good)
+    else await assert.rejects(server.ownerLink(), { message:'Pi Roam did not return a local sign-in link.' })
+  }
+})
+
+test('ignore other pages, origins, credentials, fragments and unrelated queries', async () => {
+  let calls = 0
+  const cli = async () => { calls++ }
+  for (const url of ['https://example.org', sessionUrl + '#other', sessionUrl + '&next=other',
+    sessionUrl.replace('127.0.0.1', 'user@127.0.0.1'), origin + '/?app=pi.home.app',
+    sessionUrl.replace('37856', '37857'), origin + '/_pi-roam/sign-in/owner/']) {
+    await offerSignIn(cli, { origin }, 'page', url)
+  }
+  await offerSignIn(cli, { origin:'https://example.org' }, 'page', 'https://example.org/at/w/id?app=pi.coding.app')
+  await offerSignIn(cli, { origin }, undefined, sessionUrl)
+  assert.equal(calls, 0)
+})
+
+test('a signed-in tab, cancellation or navigation never requests an owner link', async () => {
+  for (const responses of [['skip'], ['offered','cancel'], ['offered','confirm','skip'], ['offered','confirm']]) {
+    const server = { origin, ownerLink:async () => { requests++ } }
+    let requests = 0
+    const cli = async args => {
+      assert.equal(args[0], 'eval')
+      if (!responses.length) throw new Error('navigated')
+      return { result:responses.shift() }
+    }
+    await offerSignIn(cli, server, 'page', sessionUrl)
+    assert.equal(requests, 0)
+  }
+})
+
+test('confirmed sign-in pins one tab, keeps the link out of argv and resumes the same conversation', async () => {
+  for (const url of [sessionUrl, sessionUrl.replace('/at/w/', '/w/root/')]) {
+    const calls = []
+    const marker = 'private test value'
+    const answers = ['offered', 'confirm', 'ready']
+    const cli = async (args, stdin) => {
+      windowsCommand('orca.cmd', args)
+      assert.equal(args[args.indexOf('--page') + 1], 'page')
+      assert.ok(!args.join(' ').includes(marker))
+      if (args[0] !== 'wait') {
+        assert.equal(args[args.indexOf('--expect-url') + 1], args[0] === 'goto' ? origin + '/?app=pi.home.app' : url)
+      }
+      calls.push(args[0])
+      if (args[0] === 'fill') {
+        assert.ok(args.includes('--value-stdin'))
+        assert.equal(stdin, marker)
+      } else assert.equal(stdin, undefined)
+      if (args[0] === 'goto') assert.equal(args[args.indexOf('--url') + 1], url)
+      return { result:answers.shift() }
+    }
+    const server = { origin, ownerLink:async () => { calls.push('owner-link'); return marker } }
+    assert.equal(await offerSignIn(cli, server, 'page', url), 'resumed')
+    assert.deepEqual(calls, ['eval','eval','eval','owner-link','fill','wait','goto'])
+  }
+})
+
+test('a failed handoff never retries a link, navigates away or surfaces child output', async () => {
+  const answers = ['offered', 'confirm', 'ready']
+  const calls = []
+  const cli = async (args, stdin) => {
+    calls.push(args[0])
+    if (args[0] === 'fill') throw new Error(stdin)
+    return { result:answers.shift() }
+  }
+  const server = { origin, ownerLink:async () => 'private test value' }
+  assert.equal(await offerSignIn(cli, server, 'page', sessionUrl), 'failed')
+  assert.deepEqual(calls, ['eval','eval','eval','fill','eval'])
 })

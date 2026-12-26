@@ -28,6 +28,16 @@ export async function connect(pi, progress, send = request) {
   const origin = 'http://127.0.0.1:' + state.port
   return {
     origin,
+    async ownerLink() {
+      const answer = await send(data, { kind: 'command', name: 'owner-link' })
+      const prefix = origin + '/_pi-roam/sign-in/owner/#'
+      const link = answer.value
+      if (answer.kind !== 'answer' || typeof link !== 'string' || !link.startsWith(prefix) ||
+          !/^[A-Za-z0-9_-]{43}$/.test(link.slice(prefix.length))) {
+        throw new Error('Pi Roam did not return a local sign-in link.')
+      }
+      return link
+    },
     async open(folder, resume) {
       const open = () => send(data, { kind: 'command', name: 'orca-open', args: { folder, resume } })
       let answer = await open()

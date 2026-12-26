@@ -14,6 +14,12 @@ export function isSession(address, origin, id) {
   } catch { return false }
 }
 
+function workspaceSelector({ id, kind, path }) {
+  // workspace.list can return a complete CLI selector, including for folder-backed projects.
+  if (/^(identity|folder|id):/.test(id)) return id
+  return kind === 'folder' ? 'path:' + path : 'id:' + id
+}
+
 export async function openSession(orca, fresh, progress, getTools = tools, getServer = connect) {
   const context = await orca.host.call('workspace.readContext')
   if (!context?.workspaceId) throw new Error('Select an Orca workspace first.')
@@ -26,7 +32,7 @@ export async function openSession(orca, fresh, progress, getTools = tools, getSe
     throw new Error('Workspace folder is unavailable.')
   }
   const { orca: cli, pi } = await getTools()
-  const selector = space.kind === 'folder' ? 'path:' + space.path : 'id:' + space.id
+  const selector = workspaceSelector(space)
   const scope = ['--worktree', selector]
   // Resolve the target before making any changes in Pi.
   const { tabs } = await cli(['tab', 'list', ...scope])

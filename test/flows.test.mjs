@@ -60,6 +60,23 @@ test('Open reuses the resolved tab and reopens after a close. New creates one pr
   assert.deepEqual([...f.orca.storage.values()], ['session-2'])
 })
 
+for (const [kind, id] of [
+  ['worktree', 'identity:stable-key'],
+  ['folder', 'identity:folder-project-key'],
+  ['folder', 'folder:standalone'],
+  ['worktree', 'id:repo::path']
+]) {
+  test('keep the Orca selector for ' + kind + ' ' + id + ' across every tab operation', async () => {
+    const f = fixture()
+    Object.assign(f.space, { kind, id })
+    await f.open()
+    await f.open()
+    await f.open(true)
+    assert.deepEqual(f.calls.map(args => args[1]), ['list', 'create', 'list', 'switch', 'list', 'create'])
+    for (const args of f.calls) assert.deepEqual(args.slice(2, 4), ['--worktree', id])
+  })
+}
+
 test('different workspaces and folders never share a stored session', async () => {
   const f = fixture()
   await f.open()

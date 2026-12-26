@@ -13,7 +13,9 @@ For separate project windows, use [Orca 1.4.313 or later](https://github.com/sta
 
 You can open Pi Roam in another workspace while the first is still starting. Each command uses the workspace selected when you invoke it, including its folder and browser tabs. Repeated clicks during startup in the same workspace share one launch. Switching workspaces alone never starts Pi.
 
-The status button shows startup, sign-in and errors. Click **π Sign in** or press Alt+P to return to the sign-in prompt.
+New tabs load in the background. The plugin checks the focused window and project again before revealing a tab. If you have moved on, press Alt+P when you return to that project.
+
+The status button shows startup, sign-in and errors. If Pi is busy, the plugin waits up to 45 seconds for each server reply without resending the chat creation request. Click **π Sign in** or press Alt+P to return to the sign-in prompt.
 
 **Upgrading to 0.3** removes the separate Orca sidebar panel. Alt+P resumes the session saved by 0.1 or the most recent valid entry from 0.2. The first successful session request in each workspace replaces that workspace’s old list with a single session ID. All conversations remain in Pi Roam.
 

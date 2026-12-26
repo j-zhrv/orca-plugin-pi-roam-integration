@@ -46,7 +46,12 @@ export async function request(data, message) {
     const send = () => socket.write(JSON.stringify(message) + '\n')
     const fail = error => { socket.destroy(); reject(error) }
     socket.setEncoding('utf8')
-    socket.setTimeout(12000, () => fail(new Error('Pi Roam did not respond')))
+    // A busy Pi can stall for several seconds. Wait on the original request:
+    // replaying orca-open after a timeout could create a second session.
+    const login = message.name === 'owner-link'
+    socket.setTimeout(login ? 12000 : 45000, () => fail(new Error(login
+      ? 'Pi Roam sign-in timed out.'
+      : 'Pi Roam did not respond within 45 seconds. Check pi-roam status, then retry Alt+P.')))
     socket.once('error', fail)
     socket.once('end', () => fail(new Error('Pi Roam closed the connection')))
     socket.once('connect', () => verifying ? socket.write(endpoint.nonce + '\n') : send())

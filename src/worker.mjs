@@ -13,18 +13,22 @@ function workspaceSelector({ id, kind, path }) {
 
 // Worker context can follow the main window even when a detached project
 // has focus. Snapshot the window before starting Pi or publishing progress.
-export async function workspace(orca, cli) {
+async function focusedWindow(cli) {
   const { windows } = await cli(['window', 'list']).catch(error => {
     // Older single-window CLIs have no window command.
     if (error.code === 'unknown_command') return { windows: [{ kind: 'main' }] }
     throw error
   })
-  const focused = windows.find(w => w.focused) ?? (windows.length === 1 ? windows[0] : null)
+  return windows.find(w => w.focused) ?? (windows.length === 1 && windows[0].focused == null ? windows[0] : null)
+}
+
+export async function workspace(orca, cli) {
+  const focused = await focusedWindow(cli)
   if (!focused) throw new Error('Focus the Orca project window and retry.')
   const detached = focused.kind !== 'main'
   let id, raw
-  if (detached) {
-    const view = focused.view?.activeWorkspace
+  const view = focused.view?.activeWorkspace
+  if (detached || view) {
     if (!view?.workspaceKey || view.hostId !== 'local') {
       throw new Error('Select a local worktree or folder in this window.')
     }
@@ -37,6 +41,10 @@ export async function workspace(orca, cli) {
   const { workspaces } = await orca.host.call('workspace.list')
   let space = workspaces.find(w => w.id === id || (raw && w.id === 'id:' + raw))
   if (!space && raw) {
+    // Match the full repo ID and path, never a display name or path alone.
+    space = workspaces.find(w => w.hostId === 'local' && w.projectId && w.projectId + '::' + w.path === raw)
+  }
+  if (!space && raw) {
     // Window views use raw worktree IDs. The plugin host normally uses identity: selectors.
     const { worktree } = await cli(['worktree', 'show', '--worktree', 'id:' + raw])
     if (worktree.id === raw && worktree.hostId === 'local') {
@@ -46,7 +54,24 @@ export async function workspace(orca, cli) {
   if (!space || (space.hostId && space.hostId !== 'local') || !isAbsolute(space.path)) {
     throw new Error('Select a local worktree or folder. Remote workspaces are not supported.')
   }
-  return { space, key: sessionKey(space), scope: ['--worktree', workspaceSelector(space)], detached, raw }
+  return { space, key: sessionKey(space), scope: ['--worktree', workspaceSelector(space)],
+    detached, raw, windowKey: focused.windowKey }
+}
+
+// Creation can take seconds. Only reveal the page if the original project
+// still has focus when it is ready. Never activate a different window.
+async function stillHere(orca, cli, target) {
+  try {
+    const current = await focusedWindow(cli)
+    if (!current || current.windowKey !== target.windowKey || (current.kind !== 'main') !== target.detached) {
+      return false
+    }
+    const view = current.view?.activeWorkspace
+    if (target.raw) return view?.hostId === 'local' && view.workspaceKey === target.raw
+    return (await orca.host.call('workspace.readContext'))?.workspaceId === target.space.id
+  } catch {
+    return false
+  }
 }
 
 export async function openSession(orca, target, fresh, progress, { orca: cli, pi }, getServer = connect) {
@@ -55,32 +80,46 @@ export async function openSession(orca, target, fresh, progress, { orca: cli, pi
     throw new Error('Workspace folder is unavailable.')
   }
   const saved = fresh ? undefined : lastSession(await orca.storage.get(key))
-  const { tabs } = await cli(['tab', 'list', ...scope])
-  const server = await getServer(pi, progress)
-  const id = await server.open(space.path, saved)
+  let server, id
+  const waiting = setTimeout(() => {
+    void Promise.resolve().then(() => progress('waiting')).catch(() => {})
+  }, 4000)
+  try {
+    server = await getServer(pi, progress)
+    id = await server.open(space.path, saved)
+  } finally {
+    clearTimeout(waiting)
+  }
   // Persist before showing the tab so a failed launch can be retried.
   await orca.storage.set(key, id)
+  const { tabs } = await cli(['tab', 'list', ...scope])
   const base = { cli, server }
   const url = server.origin + '/at/w/' + id + '?app=pi.coding.app'
   const match = tabs.find(tab => tab.browserPageId &&
     (!target.raw || !tab.worktreeId || tab.worktreeId === target.raw) && isSession(tab.url, server.origin, id))
+  async function reveal(page, address, reload) {
+    if (!page) throw new Error('Orca did not return a browser tab. Retry Alt+P.')
+    if (!await stillHere(orca, cli, target)) return
+    await cli(['tab', 'switch', ...scope, '--page', page, '--focus'])
+    if (reload) await cli(['reload', ...scope, '--page', page, '--expect-url', address])
+    return { ...base, page, url: address }
+  }
   if (match) {
     try {
-      await cli(['tab', 'switch', ...scope, '--page', match.browserPageId, '--focus'])
-      if (match.loadError) await cli(['reload', ...scope, '--page', match.browserPageId, '--expect-url', match.url])
-      return { ...base, page: match.browserPageId, url: match.url }
+      return await reveal(match.browserPageId, match.url, match.loadError)
     } catch (error) {
       if (error.code !== 'browser_tab_not_found') throw error
     }
   }
-  const { browserPageId: page } = await cli(['tab', 'create', ...scope, '--url', url, '--focus'])
-  return { ...base, page, url }
+  const { browserPageId } = await cli(['tab', 'create', ...scope, '--url', url])
+  return reveal(browserPageId, url)
 }
 
 const labels = {
   idle: ['Pi Roam', 'Pi Roam', 'neutral'],
   Opening: ['Opening…', 'Открытие…', 'accent'],
   Starting: ['Starting…', 'Запуск…', 'accent'],
+  waiting: ['Waiting for Pi…', 'Ждём Pi…', 'accent'],
   'Setting up': ['Setting up…', 'Настройка…', 'accent'],
   login: ['Sign in', 'Войти', 'warning'],
   signing: ['Signing in…', 'Вход…', 'accent'],
@@ -156,7 +195,7 @@ export function register(orca, { getTools = tools, getServer = connect, open = o
       const progress = next => status(job, next)
       await progress('Opening')
       const tab = await open(orca, target, fresh, progress, toolbox, getServer)
-      if (tab?.page) await watch(job, tab)
+      if (tab?.page && active === job) await watch(job, tab)
       else await progress('idle')
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not open Pi Roam'
@@ -180,7 +219,7 @@ export function register(orca, { getTools = tools, getServer = connect, open = o
     orca.commands.register(command, () => {
       let timer
       const slow = new Promise(resolve => {
-        timer = setTimeout(() => resolve('Opening Pi Roam… See the status bar for progress.'), 2500)
+        timer = setTimeout(resolve, 2500)
       })
       return Promise.race([run(command === 'new'), slow]).finally(() => clearTimeout(timer))
     })

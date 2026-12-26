@@ -24,6 +24,7 @@ function fixture() {
   }
   const calls = [], tabs = [], sessions = []
   const cli = async args => {
+    if (args[0] === 'window') return mainWindow()
     calls.push(args)
     switch (args[1]) {
       case 'list': return { tabs }
@@ -79,7 +80,7 @@ for (const [kind, id] of [
     await f.open()
     await f.open()
     await f.open(true)
-    assert.deepEqual(f.calls.map(args => args[1]), ['list', 'create', 'list', 'switch', 'list', 'create'])
+    assert.deepEqual(f.calls.map(args => args[1]), ['list', 'create', 'switch', 'list', 'switch', 'list', 'create', 'switch'])
     for (const args of f.calls) assert.deepEqual(args.slice(2, 4), ['--worktree', id])
   })
 }
@@ -187,12 +188,17 @@ test('an archived session is replaced, not focused, even if the old tab is open'
   await f.open()
   const calls = []
   await openSession(f.orca, await workspace(f.orca, mainWindow), false, () => {}, {
-    orca: async args => { calls.push(args); return {tabs:f.tabs} }
+    orca: async args => {
+      if (args[0] === 'window') return mainWindow()
+      calls.push(args)
+      return args[1] === 'create' ? { browserPageId: 'new-page' } : { tabs: f.tabs }
+    }
   }, async () => ({ origin, open: async (folder, prior) => {
     assert.equal(prior, 'session-1')
     return 'replacement'
   }}))
-  assert.equal(calls.at(-1)[1], 'create')
+  assert.equal(calls.at(-2)[1], 'create')
+  assert.ok(calls.at(-1).includes('new-page'))
   assert.equal(f.saved(), 'replacement')
 })
 
@@ -380,7 +386,7 @@ test('a slow first window never blocks a second project or steals its login stat
   const a = { id: 'identity:a', name: 'main', path: process.cwd() }
   const b = { id: 'identity:b', name: 'main', path: join(process.cwd(), 'src') }
   let selected = a, changed, finishLogin
-  const handlers = new Map(), states = [], opens = [], tabs = []
+  const handlers = new Map(), states = [], opens = [], tabs = [], revealed = []
   const api = {
     storage: new Map(),
     host: { call: async (method, params) => {
@@ -416,10 +422,12 @@ test('a slow first window never blocks a second project or steals its login stat
     const id = args[args.indexOf('--worktree') + 1]
     if (args[1] === 'list') return { tabs: tabs.filter(t => t.id === id) }
     if (args[1] === 'switch') {
+      revealed.push(id)
       assert.equal(args[args.indexOf('--page') + 1], id + '-page')
       return {}
     }
     assert.equal(args[1], 'create')
+    assert.ok(!args.includes('--focus'))
     const url = args[args.indexOf('--url') + 1]
     tabs.push({ id, url, browserPageId: id + '-page' })
     return tabs.at(-1)
@@ -451,6 +459,7 @@ test('a slow first window never blocks a second project or steals its login stat
   assert.equal(states.at(-1).text, 'π Войти')
   assert.equal(api.storage.get(sessionKey(a)), 'first')
   assert.deepEqual(tabs.map(t => t.id), [b.id, a.id])
+  assert.deepEqual(revealed, [b.id])
   assert.ok(tabs[0].url.includes('/second?'))
   assert.ok(tabs[1].url.includes('/first?'))
   await switchTo(a)
@@ -459,6 +468,7 @@ test('a slow first window never blocks a second project or steals its login stat
   assert.equal(await handlers.get('open')(), undefined)
   assert.equal(states.at(-1).text, 'π Войти')
   finishLogin('cancel')
+  assert.deepEqual(revealed, [b.id, a.id, b.id])
   assert.equal(tabs.length, 2)
 })
 
@@ -496,4 +506,69 @@ test('the main workspace is still available with a single-window CLI', async () 
     throw Object.assign(new Error('unknown command'), { code: 'unknown_command' })
   })
   assert.equal(target.space, f.space)
+})
+
+test('a late tab cannot steal focus from another window, workspace, host or app', async () => {
+  const original = { windowKey: 'one', kind: 'project', focused: true,
+    view: { activeWorkspace: { workspaceKey: 'repo::path', hostId: 'local' } } }
+  for (const next of [
+    { ...original, windowKey: 'two' },
+    { ...original, view: { activeWorkspace: { workspaceKey: 'other', hostId: 'local' } } },
+    { ...original, view: { activeWorkspace: { workspaceKey: 'repo::path', hostId: 'remote' } } },
+    { ...original, focused: false }
+  ]) {
+    const f = fixture()
+    let front = original
+    const target = await workspace(f.orca, async () => ({ windows: [original] }))
+    const cli = async args => {
+      if (args[0] === 'window') return { windows: [front] }
+      f.calls.push(args)
+      if (args[1] === 'list') return { tabs: f.tabs }
+      if (args[1] === 'create') {
+        front = next
+        const url = args[args.indexOf('--url') + 1]
+        f.tabs.push({ url, browserPageId: 'created' })
+        return f.tabs[0]
+      }
+      assert.equal(args[1], 'switch')
+    }
+    const server = { origin, open: async (_, previous) => previous ?? 'chat' }
+    const open = () => openSession(f.orca, target, false, () => {}, { orca: cli }, async () => server)
+    assert.equal(await open(), undefined)
+    assert.equal(f.saved(), 'chat')
+    assert.equal(await open(), undefined)
+    assert.ok(!f.calls.some(args => args.includes('--focus') || args[1] === 'switch'))
+    front = original
+    assert.equal((await open()).page, 'created')
+    assert.equal(f.calls.at(-1)[1], 'switch')
+    assert.equal(f.tabs.length, 1)
+  }
+})
+
+test('a slow reply is awaited once without repeating session creation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = fixture()
+  const progress = []
+  let finish, started, requests = 0
+  const pending = new Promise(resolve => { started = resolve })
+  const server = { origin, open: async () => {
+    requests++
+    started()
+    return new Promise(resolve => { finish = resolve })
+  } }
+  const cli = async args => {
+    if (args[0] === 'window') return mainWindow()
+    if (args[1] === 'list') return { tabs: [] }
+    return { browserPageId: 'restored' }
+  }
+  const result = openSession(f.orca, await workspace(f.orca, mainWindow), false,
+    next => progress.push(next), { orca: cli }, async () => server)
+  await pending
+  t.mock.timers.tick(16500)
+  await Promise.resolve()
+  assert.deepEqual(progress, ['waiting'])
+  finish('only-session')
+  assert.equal((await result).page, 'restored')
+  assert.equal(f.saved(), 'only-session')
+  assert.equal(requests, 1)
 })

@@ -1,8 +1,8 @@
-import { fileURLToPath } from 'node:url'
+import { installCompanion } from './companion.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { request } from './channel.mjs'
 
-const companion = fileURLToPath(new URL('../roam', import.meta.url))
+const checked = new Set()
 const offline = ['ENOENT', 'ECONNREFUSED']
 
 async function channel(pi, send) {
@@ -56,17 +56,14 @@ export async function connect(pi, progress, send = request) {
     },
     async open(folder, resume) {
       const open = () => send(data, { kind: 'command', name: 'orca-open', args: { folder, resume } })
+      // A deleted source can keep serving from memory until Pi next starts.
+      if (!checked.has(data)) {
+        await installCompanion(pi, data, progress, true)
+        checked.add(data)
+      }
       let answer = await open()
       if (answer.kind === 'unknown') {
-        const { plugins } = JSON.parse(await pi(['plugin', 'list', '--json']))
-        const installed = plugins.find(p => p.name === 'local.orca')
-        if (installed) throw new Error('Check local.orca in Pi Roam → Plugins (' + installed.state + ')')
-        await progress('Setting up')
-        try {
-          await pi(['plugin', 'install', companion, '--yes'])
-        } catch {
-          throw new Error('Could not install local.orca. Check Pi Roam → Plugins and the server log.')
-        }
+        await installCompanion(pi, data, progress)
         answer = await open()
       }
       const session = answer.value?.session

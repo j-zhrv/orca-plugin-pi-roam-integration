@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pi-roam",
   "name": "Pi Roam",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Start and revisit private Pi Roam chats from the workspace sidebar. First use starts Pi Roam and installs the bundled local.orca companion.",
   "engines": { "orca": ">=1.4.300" },
   "execution": "trusted-worker",

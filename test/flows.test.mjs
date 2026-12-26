@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { mkdir, mkdtemp, rm, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { windowsChannel } from '../src/channel.mjs'
 import { windowsCommand } from '../src/cli.mjs'
@@ -110,15 +111,21 @@ test('only a matching local session route can be reused', () => {
   }
 })
 
-test('on first use start locally and install the packaged module exactly once', async () => {
+test('on first use start locally and install the packaged module exactly once', async t => {
+  const scratch = join(homedir(), '.cache', 'agent-scratch')
+  await mkdir(scratch, { recursive:true })
+  const root = await mkdtemp(join(scratch, 'pi-install-'))
+  t.after(() => rm(root, { recursive:true, force:true }))
   const calls = []
   let running = false, ready = false
   const pi = async args => {
     calls.push(args)
-    if (args[0] === 'paths') return JSON.stringify({data:'test'})
+    if (args[0] === 'paths') return JSON.stringify({data:root})
     if (args[0] === 'start') { running = true; return 'ignored' }
     if (args[1] === 'list') return '{"plugins":[]}'
+    if (args[1] === 'sources') return '{"sources":[]}'
     if (args[1] === 'install') {
+      assert.ok(args[2].startsWith(join(root,'orca-companion-')))
       const manifest = JSON.parse(await readFile(join(args[2], 'plugin.json'), 'utf8'))
       assert.equal(manifest.name, 'local.orca')
       ready = true
@@ -127,7 +134,7 @@ test('on first use start locally and install the packaged module exactly once', 
     throw new Error('unexpected invocation')
   }
   const send = async (data, msg) => {
-    assert.equal(data, 'test')
+    assert.equal(data, root)
     if (!running) throw Object.assign(new Error('offline'), {code: 'ENOENT'})
     if (msg.kind === 'status') return { kind:'running', port:37856 }
     assert.equal(msg.args.folder, '/a folder/код')
@@ -383,4 +390,20 @@ test('status follows login, repeated Open reuses its prompt and a stale choice c
   finish('failed')
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(states.at(-1).tone, 'neutral')
+})
+
+test('only a missing directory belonging to an older Orca build qualifies for relinking', async () => {
+  const { missingBundle } = await import('../src/companion.mjs')
+  const path = join(process.cwd(), 'plugins', 'local.pi-roam', 'e'.repeat(64), 'roam')
+  const old = {
+    source: 'dir:' + path, pinned:false, plugins:['local.orca'], running:{ kind:'dir', path },
+    listing:{ layer:'app', file:null, shadows:[] }
+  }
+  assert.ok(await missingBundle(old))
+  assert.ok(await missingBundle({ ...old, running:null, wanted:old.running, plugins:[] }))
+  for (const change of [
+    { pinned:true }, { plugins:['other'] }, { plugins:['local.orca', 'other'] },
+    { listing:{ ...old.listing, file:'pi.json' } }, { listing:{ ...old.listing, layer:'policy' } },
+    { running:{ kind:'dir', path:path + '-custom' } }, { source:'git:example' }
+  ]) assert.equal(await missingBundle({ ...old, ...change }), false)
 })

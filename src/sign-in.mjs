@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { isCodingUrl } from './history.mjs'
+import { isCodingUrl } from './session.mjs'
 
 // Runs in the pinned Pi tab. Keep the expression compatible with .cmd launchers.
 async function present(id) {

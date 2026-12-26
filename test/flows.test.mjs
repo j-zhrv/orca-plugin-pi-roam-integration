@@ -5,12 +5,15 @@ import { mkdir, mkdtemp, rm, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { windowsChannel } from '../src/channel.mjs'
 import { windowsCommand } from '../src/cli.mjs'
-import { historyKey, history, remember, inspectChats } from '../src/history.mjs'
-import { connect, runningOrigin } from '../src/roam.mjs'
+import { sessionKey, isSession } from '../src/session.mjs'
+import { connect } from '../src/roam.mjs'
 import { offerSignIn } from '../src/sign-in.mjs'
-import { openSession, register, isSession } from '../src/worker.mjs'
+import { openSession, register, workspace } from '../src/worker.mjs'
 
 const origin = 'http://127.0.0.1:37856'
+
+const mainWindow = async () => ({ windows: [{ kind: 'main', focused: true }] })
+const mainTools = async () => ({ orca: mainWindow })
 
 function fixture() {
   const space = { hostId: 'local', id: 'repo::path', path: process.cwd(), kind: 'worktree' }
@@ -21,7 +24,6 @@ function fixture() {
   }
   const calls = [], tabs = [], sessions = []
   const cli = async args => {
-    if (args[0] === 'eval') return { result: '[]' }
     calls.push(args)
     switch (args[1]) {
       case 'list': return { tabs }
@@ -44,8 +46,8 @@ function fixture() {
   }
   return {
     space, orca, calls, tabs, sessions,
-    rows: () => history(orca.storage, historyKey(space)),
-    open: (fresh = false, selection) => openSession(orca, fresh, () => {}, async () => ({ orca: cli }), async () => server, { selection })
+    saved: () => orca.storage.get(sessionKey(space)),
+    open: async (fresh = false) => openSession(orca, await workspace(orca, mainWindow), fresh, () => {}, { orca: cli }, async () => server)
   }
 }
 
@@ -62,7 +64,7 @@ test('Open reuses the resolved tab and reopens after a close. New creates one pr
   assert.equal(f.sessions.length, 2)
   assert.equal(f.tabs.length, 2)
   assert.ok(f.calls.at(-1).includes('page-1'))
-  assert.deepEqual((await f.rows()).map(row => row.id), ['session-2', 'session-1'])
+  assert.equal(f.saved(), 'session-2')
 })
 
 for (const [kind, id] of [
@@ -140,11 +142,11 @@ test('on first use start locally and install the packaged module exactly once', 
     assert.equal(msg.args.folder, '/a folder/код')
     return ready ? {kind:'answer', value:{session:'test-id'}} : {kind:'unknown'}
   }
-  for (let i = 0; i < 2; i++) {
-    const server = await connect(pi, () => {}, send)
+  const servers = await Promise.all([connect(pi, () => {}, send), connect(pi, () => {}, send)])
+  await Promise.all(servers.map(async server => {
     assert.equal(server.origin, origin)
     assert.equal(await server.open('/a folder/код'), 'test-id')
-  }
+  }))
   assert.deepEqual(calls.filter(a => a[0] === 'start'), [['start','--host','127.0.0.1']])
   assert.equal(calls.filter(a => a[1] === 'install').length, 1)
 })
@@ -162,9 +164,10 @@ test('respect an intentionally disabled companion', async () => {
 
 test('repeated keypresses coalesce while a command is running, then allow retry', async () => {
   const handlers = new Map()
-  const api = { host:{call: async () => {}}, commands:{register:(id, fn)=>handlers.set(id, fn)} }
+  const { orca: api } = fixture()
+  api.commands = { register: (id, fn) => handlers.set(id, fn) }
   const calls = []
-  register(api, async (_, fresh) => { calls.push(fresh) })
+  register(api, { getTools: mainTools, open: async (_, target, fresh) => { calls.push(fresh) } })
   await Promise.all([handlers.get('open')(), handlers.get('open')()])
   await handlers.get('new')()
   assert.deepEqual(calls, [false,true])
@@ -183,24 +186,24 @@ test('an archived session is replaced, not focused, even if the old tab is open'
   const f = fixture()
   await f.open()
   const calls = []
-  await openSession(f.orca, false, () => {}, async () => ({
+  await openSession(f.orca, await workspace(f.orca, mainWindow), false, () => {}, {
     orca: async args => { calls.push(args); return {tabs:f.tabs} }
-  }), async () => ({ origin, open: async (folder, prior) => {
+  }, async () => ({ origin, open: async (folder, prior) => {
     assert.equal(prior, 'session-1')
     return 'replacement'
   }}))
   assert.equal(calls.at(-1)[1], 'create')
-  assert.deepEqual((await f.rows()).map(row => row.id), ['replacement'])
+  assert.equal(f.saved(), 'replacement')
 })
 
 test('a failed tab launch retains the session id for a safe retry', async () => {
   const f = fixture()
-  await assert.rejects(openSession(f.orca, false, () => {}, async () => ({
+  await assert.rejects(openSession(f.orca, await workspace(f.orca, mainWindow), false, () => {}, {
     orca: async args => {
       if (args[1] === 'create') throw new Error('tab unavailable')
       return {tabs:[]}
     }
-  }), async () => ({origin,open:async ()=>'saved'})), /tab unavailable/)
+  }, async () => ({origin,open:async ()=>'saved'})), /tab unavailable/)
   await f.open()
   assert.equal(f.sessions.length,0)
   assert.ok(f.tabs[0].url.includes('/saved?'))
@@ -289,66 +292,27 @@ test('a failed handoff never retries a link, navigates away or surfaces child ou
   assert.deepEqual(calls, ['eval','eval','eval','fill','eval'])
 })
 
-test('upgrade a v0.1 chat even when the first action is New, then resume and focus it', async () => {
-  const f = fixture()
-  const key = historyKey(f.space)
-  f.orca.storage.set(key, 'legacy')
-  assert.deepEqual(await f.rows(), [{ id: 'legacy', at: 0, title: '' }])
-  await f.open(true)
-  await f.open(false, { key, id: 'legacy' })
-  await f.open()
-  assert.equal(f.calls.at(-1)[1], 'switch')
-  assert.equal(f.sessions.length, 1)
-  assert.deepEqual((await f.rows()).map(row => row.id), ['legacy', 'session-1'])
-})
-
-test('stale workspace and arbitrary resume requests cannot open tabs or start Pi', async () => {
-  const f = fixture()
-  const key = historyKey(f.space)
-  await assert.rejects(f.open(false, { key, id: 'unrelated' }), /Refresh/)
-  f.space.id = 'different'
-  await assert.rejects(f.open(true, { key }), /changed/)
-  assert.deepEqual(f.calls, [])
-  assert.equal(f.orca.storage.size, 0)
-})
-
-test('history ignores malformed and duplicated IDs, stays bounded and preserves other chats on replacement', async () => {
-  const saved = [null, {}, { id: 'invalid?' }, { id: 'kept', title: 'Valid' }, { id: 'kept' }]
-  let rows = await history(new Map([['key', saved]]), 'key')
-  assert.deepEqual(rows, [{ id: 'kept', at: 0, title: 'Valid' }])
-  for (let i = 0; i < 55; i++) rows = remember(rows, 'id-' + i)
-  rows = remember(rows, 'replacement', 'id-10')
-  assert.equal(rows.length, 50)
-  assert.equal(rows[0].id, 'replacement')
-  assert.equal(rows.at(-1).id, 'id-5')
-  assert.ok(!rows.some(row => row.id === 'id-10'))
-})
-
-test('reading history on a stopped Pi cannot start a server or create a link', async () => {
-  const pi = async args => { assert.deepEqual(args, ['paths','--json']); return '{"data":"test"}' }
-  assert.equal(await runningOrigin(pi, async (_, msg) => {
-    assert.deepEqual(msg, { kind: 'status' })
-    throw Object.assign(new Error('offline'), { code: 'ECONNREFUSED' })
-  }), null)
-})
-
-test('title lookup is pinned to a known session, uses no other projects and skips a pending login', async () => {
-  const url = origin + '/w/root/known?app=pi.coding.app'
-  const rows = [{ id: 'known', title: '' }]
-  const tabs = [url.replace('known', 'unrelated'), url + '#other', url.replace('37856', '37857'), url]
-    .map((url, i) => ({ url, browserPageId: 'p' + i }))
-  let queries = 0
-  const cli = async args => {
-    queries++
-    assert.deepEqual(args.slice(0, 5), ['eval','--page','p3','--expect-url',url])
-    windowsCommand('orca.cmd', args)
-    return { result: JSON.stringify({ active:true, titles:['  Layout\n update'] }) }
+test('Open resumes v0.1 and v0.2 sessions and keeps only the last ID', async () => {
+  for (const saved of ['legacy', [null, {}, { id: 'invalid?' }, { id: 'legacy', title: 'Example' }, { id: 'older' }]]) {
+    const f = fixture()
+    f.orca.storage.set(sessionKey(f.space), saved)
+    await f.open()
+    assert.equal(f.sessions.length, 0)
+    assert.ok(f.tabs[0].url.includes('/legacy?'))
+    assert.equal(f.saved(), 'legacy')
+    await f.open()
+    assert.equal(f.calls.at(-1)[1], 'switch')
   }
-  await inspectChats(cli, tabs, origin, rows, new Map([['p3', 'login']]))
-  assert.equal(queries, 0)
-  await inspectChats(cli, tabs, origin, rows)
-  assert.equal(queries, 1)
-  assert.equal(rows[0].title, 'Layout update')
+})
+
+test('New on upgrade starts a fresh session and Open ignores malformed values', async () => {
+  for (const [fresh, saved] of [[true, [{ id: 'legacy' }]], [false, '../other'], [false, [{ id: 42 }]]]) {
+    const f = fixture()
+    f.orca.storage.set(sessionKey(f.space), saved)
+    await f.open(fresh)
+    assert.equal(f.saved(), 'session-1')
+    assert.equal(f.sessions.length, 1)
+  }
 })
 
 test('one prompt can wait indefinitely without renewing an owner link', async () => {
@@ -374,13 +338,17 @@ test('status follows login, repeated Open reuses its prompt and a stale choice c
   const api = {
     commands: { register: (id, fn) => commands.set(id, fn) },
     events: { on: (_, fn) => { switchTo = fn } },
-    host: { call: async (_, status) => { if (status) states.push(status) } }
+    host: { call: async (method, status) => {
+      if (method === 'workspace.readContext') return { workspaceId: 'a' }
+      if (method === 'workspace.list') return { workspaces: [{ id: 'a', path: process.cwd() }] }
+      states.push(status)
+    } }
   }
-  register(api, async () => ({ page:'one', workspaceId:'a' }), async (_, server, page, url, notify) => {
+  register(api, { getTools: mainTools, open: async () => ({ page:'one' }), signIn: async (_, server, page, url, notify) => {
     prompts++
     notify('login', 'ru')
     return new Promise(resolve => { finish = resolve })
-  })
+  } })
   await switchTo({ context:{workspaceId:'a'} })
   await commands.get('open')()
   await commands.get('open')()
@@ -406,4 +374,126 @@ test('only a missing directory belonging to an older Orca build qualifies for re
     { listing:{ ...old.listing, file:'pi.json' } }, { listing:{ ...old.listing, layer:'policy' } },
     { running:{ kind:'dir', path:path + '-custom' } }, { source:'git:example' }
   ]) assert.equal(await missingBundle({ ...old, ...change }), false)
+})
+
+test('a slow first window never blocks a second project or steals its login status', async () => {
+  const a = { id: 'identity:a', name: 'main', path: process.cwd() }
+  const b = { id: 'identity:b', name: 'main', path: join(process.cwd(), 'src') }
+  let selected = a, changed, finishLogin
+  const handlers = new Map(), states = [], opens = [], tabs = []
+  const api = {
+    storage: new Map(),
+    host: { call: async (method, params) => {
+      if (method === 'workspace.readContext') return { workspaceId: a.id }
+      if (method === 'workspace.list') return { workspaces: [a, b] }
+      assert.equal(method, 'statusBar.update')
+      states.push(params)
+    } },
+    commands: { register: (id, fn) => handlers.set(id, fn) },
+    events: { on: (_, fn) => { changed = fn } }
+  }
+  const switchTo = async space => {
+    selected = space
+    await changed({ context: { workspaceId: space.id } })
+  }
+  let release, started
+  const blocked = new Promise(resolve => { release = resolve })
+  const starting = new Promise(resolve => { started = resolve })
+  const server = { origin, open: async (folder, previous) => {
+    opens.push(folder)
+    if (folder === a.path) { started(); await blocked }
+    return previous || (folder === a.path ? 'first' : 'second')
+  } }
+  const cli = async args => {
+    if (args[0] === 'window') return { windows: [
+      { kind: 'main', focused: selected === a },
+      { kind: 'project', focused: selected === b, view: { activeWorkspace: { workspaceKey: 'repo::b', hostId: 'local' } } }
+    ] }
+    if (args[0] === 'worktree') {
+      assert.deepEqual(args, ['worktree', 'show', '--worktree', 'id:repo::b'])
+      return { worktree: { id: 'repo::b', hostId: 'local', path: b.path, address: { worktree: b.id } } }
+    }
+    const id = args[args.indexOf('--worktree') + 1]
+    if (args[1] === 'list') return { tabs: tabs.filter(t => t.id === id) }
+    if (args[1] === 'switch') {
+      assert.equal(args[args.indexOf('--page') + 1], id + '-page')
+      return {}
+    }
+    assert.equal(args[1], 'create')
+    const url = args[args.indexOf('--url') + 1]
+    tabs.push({ id, url, browserPageId: id + '-page' })
+    return tabs.at(-1)
+  }
+  register(api, {
+    getTools: async () => ({ orca: cli }),
+    getServer: async () => server,
+    signIn: async (_, server, page, url, notify) => {
+      if (page === b.id + '-page') {
+        notify('login', 'ru')
+        return new Promise(resolve => { finishLogin = resolve })
+      }
+      return 'active'
+    }
+  })
+  await switchTo(a)
+  const first = handlers.get('open')()
+  await starting
+  try {
+    assert.equal(await handlers.get('open')(), undefined)
+    await switchTo(b)
+    assert.equal(await handlers.get('open')(), undefined)
+    assert.deepEqual(opens, [a.path, b.path])
+    assert.deepEqual(tabs.map(t => t.id), [b.id])
+    assert.equal(api.storage.get(sessionKey(b)), 'second')
+    assert.equal(states.at(-1).text, 'π Войти')
+  } finally { release() }
+  assert.equal(await first, undefined)
+  assert.equal(states.at(-1).text, 'π Войти')
+  assert.equal(api.storage.get(sessionKey(a)), 'first')
+  assert.deepEqual(tabs.map(t => t.id), [b.id, a.id])
+  assert.ok(tabs[0].url.includes('/second?'))
+  assert.ok(tabs[1].url.includes('/first?'))
+  await switchTo(a)
+  assert.equal(await handlers.get('open')(), undefined)
+  await switchTo(b)
+  assert.equal(await handlers.get('open')(), undefined)
+  assert.equal(states.at(-1).text, 'π Войти')
+  finishLogin('cancel')
+  assert.equal(tabs.length, 2)
+})
+
+test('an unfocused, remote or stale detached window never falls back to the main project', async () => {
+  const f = fixture()
+  const view = { activeWorkspace: { hostId: 'local', workspaceKey: 'other' } }
+  for (const window of [
+    { focused: false, view },
+    { focused: true, view: {} },
+    { focused: true, view: { activeWorkspace: { hostId: 'ssh:remote', workspaceKey: f.space.id } } },
+    { focused: true, view }
+  ]) {
+    const cli = async args => args[0] === 'window'
+      ? { windows: [{ kind: 'main' }, { kind: 'workspace', ...window }] }
+      : { worktree: { id: 'other', hostId: 'local', path: join(f.space.path, 'src'), address: { worktree: f.space.id } } }
+    await assert.rejects(workspace(f.orca, cli), /Focus|Select a local/)
+  }
+})
+
+test('detached folder windows keep their own folder selector', async () => {
+  const f = fixture()
+  f.space.id = 'folder:example'
+  f.space.kind = 'folder'
+  const target = await workspace(f.orca, async () => ({
+    windows: [{ kind: 'workspace', focused: true, view: { activeWorkspace: {
+      hostId: 'local', workspaceKey: f.space.id
+    } } }]
+  }))
+  assert.deepEqual(target.scope, ['--worktree', f.space.id])
+})
+
+test('the main workspace is still available with a single-window CLI', async () => {
+  const f = fixture()
+  const target = await workspace(f.orca, async () => {
+    throw Object.assign(new Error('unknown command'), { code: 'unknown_command' })
+  })
+  assert.equal(target.space, f.space)
 })

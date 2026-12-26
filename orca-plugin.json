@@ -2,20 +2,13 @@
   "manifestVersion": 2,
   "id": "pi-roam",
   "name": "Pi Roam",
-  "version": "0.2.1",
-  "description": "Start and revisit private Pi Roam chats from the workspace sidebar. First use starts Pi Roam and installs the bundled local.orca companion.",
+  "version": "0.3.0",
+  "description": "Open or resume a private Pi Roam chat in each local Orca workspace. First use starts Pi Roam and installs the bundled local.orca companion.",
   "engines": { "orca": ">=1.4.300" },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.mjs",
   "contributes": {
-    "panels": [
-      {
-        "id": "history", "title": "Pi Roam",
-        "icon": { "path": "M3 8Q4 6 7 6H21M9 6Q9 15 6 20M16 6V17Q16 21 21 19" },
-        "entry": "src/panel.tsx", "ui": "components"
-      }
-    ],
     "events": [{ "on": "workspace.changed" }],
     "commands": [
       { "id": "open", "title": "Pi Roam: Open", "when": "workspace" },

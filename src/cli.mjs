@@ -88,6 +88,10 @@ export async function tools() {
       catch { throw new Error('Invalid Orca CLI response. Check the CLI version.') }
       if (!reply.ok) {
         const code = reply.error?.code || 'unknown'
+        if (args[0] === 'tab' && args[1] === 'create' &&
+            (code === 'browser_tab_not_found' || reply.error?.message === 'browser_tab_not_found')) {
+          throw new Error('Orca could not create a tab. For separate windows, update Orca to 1.4.313 or later, restart it and retry Alt+P.')
+        }
         throw Object.assign(new Error('Orca ' + args.slice(0, 2).join(' ') + ': ' + code), { code })
       }
       return reply.result

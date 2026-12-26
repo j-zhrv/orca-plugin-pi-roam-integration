@@ -1,0 +1,17 @@
+{
+  "name": "pi-roam-orca",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.12.0"
+  },
+  "description": "Open a private coding session on this device from Orca's local worker.",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "local.orca",
+  "version": "0.1.0",
+  "title": "Orca workspaces",
+  "description": "Open a private coding session on this device from Orca's local worker.",
+  "requires": ["pi.coding", "pi.sessions", "pi.environments"]
+}

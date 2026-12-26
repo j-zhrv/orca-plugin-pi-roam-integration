@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "pi-roam",
+  "name": "Pi Roam",
+  "version": "0.1.0",
+  "description": "Open private Pi Roam sessions in the current local workspace. First use starts Pi Roam and installs the bundled local.orca companion.",
+  "engines": { "orca": ">=1.4.300" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "commands": [
+      { "id": "open", "title": "Pi Roam: Open", "when": "workspace" },
+      { "id": "new", "title": "Pi Roam: New Session", "when": "workspace" }
+    ],
+    "keybindings": [
+      { "command": "open", "key": "Alt+P", "when": "workspace" },
+      { "command": "new", "key": "Alt+Shift+P", "when": "workspace" }
+    ],
+    "statusBarItems": [
+      { "id": "roam", "text": "π Pi Roam", "command": "open", "tooltip": "Open Pi Roam here (Alt+P) · New session (Alt+Shift+P)" }
+    ]
+  },
+  "capabilities": [{ "kind": "workspace:read" }, { "kind": "storage:own" }]
+}

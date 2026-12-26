@@ -5,13 +5,32 @@ import { request } from './channel.mjs'
 const companion = fileURLToPath(new URL('../roam', import.meta.url))
 const offline = ['ENOENT', 'ECONNREFUSED']
 
-export async function connect(pi, progress, send = request) {
+async function channel(pi, send) {
   const { data } = JSON.parse(await pi(['paths', '--json']))
   if (!data || typeof data !== 'string') throw new Error('Upgrade the Pi Roam CLI to 1.12 or later.')
   const status = () => send(data, { kind: 'status' }).catch(error => {
     if (!offline.includes(error.code)) throw error
     return { kind: 'offline' }
   })
+  return { data, status }
+}
+
+// Looking at history must never start Pi, install anything or issue an owner link.
+export async function runningOrigin(pi, send = request) {
+  const { status } = await channel(pi, send)
+  const state = await status()
+  return state.kind === 'running' ? originOf(state) : null
+}
+
+function originOf(state) {
+  if (state.kind !== 'running' || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535) {
+    throw new Error('Pi Roam is not ready. Check pi-roam status.')
+  }
+  return 'http://127.0.0.1:' + state.port
+}
+
+export async function connect(pi, progress, send = request) {
+  const { data, status } = await channel(pi, send)
   let state = await status()
   if (state.kind === 'offline') {
     await progress('Starting')
@@ -22,10 +41,7 @@ export async function connect(pi, progress, send = request) {
     await delay(250)
     state = await status()
   }
-  if (state.kind !== 'running' || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535) {
-    throw new Error('Pi Roam is not ready. Check pi-roam status.')
-  }
-  const origin = 'http://127.0.0.1:' + state.port
+  const origin = originOf(state)
   return {
     origin,
     async ownerLink() {

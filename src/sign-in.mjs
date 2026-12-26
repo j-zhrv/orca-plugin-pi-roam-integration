@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { isCodingUrl } from './history.mjs'
 
 // Runs in the pinned Pi tab. Keep the expression compatible with .cmd launchers.
 async function present(id) {
@@ -7,12 +8,13 @@ async function present(id) {
   if (document.readyState === 'loading') {
     await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
   }
-  if (!signedOut()) return 'skip';
+  if (!signedOut()) return document.querySelector('[data-coding-session]') ? 'active' : 'skip';
   for (let i = 0; !document.querySelector('.pi-roam-signed-out') && i < 60; i++) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   const original = document.querySelector('.pi-roam-signed-out');
-  if (!signedOut() || !original || document.getElementById('pi-orca-dialog')) return 'skip';
+  if (!signedOut() || !original) return 'skip';
+  document.getElementById('pi-orca-dialog')?.remove();
   const ru = navigator.language.startsWith('ru');
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
   const add = (parent, tag, text, style) => {
@@ -45,7 +47,7 @@ async function present(id) {
   no.autofocus = true;
   dialog.dataset.request = id;
   dialog.choice = new Promise(resolve => {
-    let timer = setTimeout(() => dialog.close(), 60000);
+    let timer;
     dialog.onclose = () => {
       clearTimeout(timer);
       original.style.removeProperty('visibility');
@@ -76,13 +78,12 @@ async function present(id) {
   });
   dialog.showModal();
   original.style.visibility = 'hidden';
-  return 'offered';
+  return ru ? 'offered-ru' : 'offered';
 }
 
-export async function offerSignIn(cli, server, page, url) {
+export async function offerSignIn(cli, server, page, url, notify = () => {}) {
   const { origin } = server
-  if (!page || typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin) || !url.startsWith(origin + '/') ||
-      !/^\/(?:at\/w|w(?:\/[\w-]+)*)\/[\w-]+\?app=pi\.coding\.app$/.test(url.slice(origin.length))) return
+  if (!page || !isCodingUrl(url, origin)) return
   const id = 'pi-orca-' + randomBytes(16).toString('hex')
   const target = ['--page', page, '--expect-url', url]
   const evaluate = async expression => (await cli(['eval', ...target, '--expression', expression])).result
@@ -92,15 +93,22 @@ export async function offerSignIn(cli, server, page, url) {
     if (error.code === 'browser_expected_url_mismatch' || error.code === 'browser_tab_not_found') return 'skip'
     return 'unavailable'
   })
-  if (shown !== 'offered') return shown
+  if (shown !== 'offered' && shown !== 'offered-ru') return shown
+  notify('login', shown === 'offered-ru' ? 'ru' : 'en')
   const dialog = "document.querySelector('#pi-orca-dialog[data-request=" + id + "]')"
-  const choice = await evaluate(dialog + '?.choice').catch(() => 'cancel')
+  // Keep each CLI call bounded. The same prompt and choice survive across calls.
+  const wait = "Promise.race([" + dialog + "?.choice,new Promise(r=>setTimeout(()=>r('waiting'),20000))])"
+  let choice
+  do {
+    choice = await evaluate(wait).catch(() => 'cancel')
+  } while (choice === 'waiting')
   if (choice !== 'confirm') return 'cancel'
   const ready = "document.documentElement.hasAttribute('data-pi-roam-signed-out') && " +
     dialog + "?.querySelector('#" + id + "') ? 'ready' : 'skip'"
   if (await evaluate(ready).catch(() => 'skip') !== 'ready') return 'cancel'
   try {
     // Keep the one-time link out of argv, the clipboard, plugin storage and status messages.
+    notify('signing')
     const link = await server.ownerLink()
     await cli(['fill', ...target, '--selector', '#' + id, '--value-stdin'], link)
     const home = origin + '/?app=pi.home.app'

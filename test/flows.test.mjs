@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { windowsChannel } from '../src/channel.mjs'
 import { windowsCommand } from '../src/cli.mjs'
-import { connect } from '../src/roam.mjs'
+import { historyKey, history, remember, inspectChats } from '../src/history.mjs'
+import { connect, runningOrigin } from '../src/roam.mjs'
 import { offerSignIn } from '../src/sign-in.mjs'
 import { openSession, register, isSession } from '../src/worker.mjs'
 
@@ -19,6 +20,7 @@ function fixture() {
   }
   const calls = [], tabs = [], sessions = []
   const cli = async args => {
+    if (args[0] === 'eval') return { result: '[]' }
     calls.push(args)
     switch (args[1]) {
       case 'list': return { tabs }
@@ -41,7 +43,8 @@ function fixture() {
   }
   return {
     space, orca, calls, tabs, sessions,
-    open: (fresh = false) => openSession(orca, fresh, () => {}, async () => ({ orca: cli }), async () => server)
+    rows: () => history(orca.storage, historyKey(space)),
+    open: (fresh = false, selection) => openSession(orca, fresh, () => {}, async () => ({ orca: cli }), async () => server, { selection })
   }
 }
 
@@ -58,7 +61,7 @@ test('Open reuses the resolved tab and reopens after a close. New creates one pr
   assert.equal(f.sessions.length, 2)
   assert.equal(f.tabs.length, 2)
   assert.ok(f.calls.at(-1).includes('page-1'))
-  assert.deepEqual([...f.orca.storage.values()], ['session-2'])
+  assert.deepEqual((await f.rows()).map(row => row.id), ['session-2', 'session-1'])
 })
 
 for (const [kind, id] of [
@@ -180,7 +183,7 @@ test('an archived session is replaced, not focused, even if the old tab is open'
     return 'replacement'
   }}))
   assert.equal(calls.at(-1)[1], 'create')
-  assert.deepEqual([...f.orca.storage.values()], ['replacement'])
+  assert.deepEqual((await f.rows()).map(row => row.id), ['replacement'])
 })
 
 test('a failed tab launch retains the session id for a safe retry', async () => {
@@ -277,4 +280,107 @@ test('a failed handoff never retries a link, navigates away or surfaces child ou
   const server = { origin, ownerLink:async () => 'private test value' }
   assert.equal(await offerSignIn(cli, server, 'page', sessionUrl), 'failed')
   assert.deepEqual(calls, ['eval','eval','eval','fill','eval'])
+})
+
+test('upgrade a v0.1 chat even when the first action is New, then resume and focus it', async () => {
+  const f = fixture()
+  const key = historyKey(f.space)
+  f.orca.storage.set(key, 'legacy')
+  assert.deepEqual(await f.rows(), [{ id: 'legacy', at: 0, title: '' }])
+  await f.open(true)
+  await f.open(false, { key, id: 'legacy' })
+  await f.open()
+  assert.equal(f.calls.at(-1)[1], 'switch')
+  assert.equal(f.sessions.length, 1)
+  assert.deepEqual((await f.rows()).map(row => row.id), ['legacy', 'session-1'])
+})
+
+test('stale workspace and arbitrary resume requests cannot open tabs or start Pi', async () => {
+  const f = fixture()
+  const key = historyKey(f.space)
+  await assert.rejects(f.open(false, { key, id: 'unrelated' }), /Refresh/)
+  f.space.id = 'different'
+  await assert.rejects(f.open(true, { key }), /changed/)
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.orca.storage.size, 0)
+})
+
+test('history ignores malformed and duplicated IDs, stays bounded and preserves other chats on replacement', async () => {
+  const saved = [null, {}, { id: 'invalid?' }, { id: 'kept', title: 'Valid' }, { id: 'kept' }]
+  let rows = await history(new Map([['key', saved]]), 'key')
+  assert.deepEqual(rows, [{ id: 'kept', at: 0, title: 'Valid' }])
+  for (let i = 0; i < 55; i++) rows = remember(rows, 'id-' + i)
+  rows = remember(rows, 'replacement', 'id-10')
+  assert.equal(rows.length, 50)
+  assert.equal(rows[0].id, 'replacement')
+  assert.equal(rows.at(-1).id, 'id-5')
+  assert.ok(!rows.some(row => row.id === 'id-10'))
+})
+
+test('reading history on a stopped Pi cannot start a server or create a link', async () => {
+  const pi = async args => { assert.deepEqual(args, ['paths','--json']); return '{"data":"test"}' }
+  assert.equal(await runningOrigin(pi, async (_, msg) => {
+    assert.deepEqual(msg, { kind: 'status' })
+    throw Object.assign(new Error('offline'), { code: 'ECONNREFUSED' })
+  }), null)
+})
+
+test('title lookup is pinned to a known session, uses no other projects and skips a pending login', async () => {
+  const url = origin + '/w/root/known?app=pi.coding.app'
+  const rows = [{ id: 'known', title: '' }]
+  const tabs = [url.replace('known', 'unrelated'), url + '#other', url.replace('37856', '37857'), url]
+    .map((url, i) => ({ url, browserPageId: 'p' + i }))
+  let queries = 0
+  const cli = async args => {
+    queries++
+    assert.deepEqual(args.slice(0, 5), ['eval','--page','p3','--expect-url',url])
+    windowsCommand('orca.cmd', args)
+    return { result: JSON.stringify({ active:true, titles:['  Layout\n update'] }) }
+  }
+  await inspectChats(cli, tabs, origin, rows, new Map([['p3', 'login']]))
+  assert.equal(queries, 0)
+  await inspectChats(cli, tabs, origin, rows)
+  assert.equal(queries, 1)
+  assert.equal(rows[0].title, 'Layout update')
+})
+
+test('one prompt can wait indefinitely without renewing an owner link', async () => {
+  let links = 0
+  const answers = ['offered-ru', ...Array(6).fill('waiting'), 'confirm', 'ready']
+  const states = []
+  const cli = async args => {
+    if (args[0] === 'eval') {
+      assert.equal(links, 0)
+      return { result: answers.shift() }
+    }
+  }
+  const server = { origin, ownerLink: async () => { links++; return 'stub' } }
+  const result = await offerSignIn(cli, server, 'page', sessionUrl, state => states.push(state))
+  assert.deepEqual(states, ['login','signing'])
+  assert.equal(result, 'resumed')
+  assert.equal(links, 1)
+})
+
+test('status follows login, repeated Open reuses its prompt and a stale choice cannot affect a new workspace', async () => {
+  const commands = new Map(), states = []
+  let switchTo, finish, prompts = 0
+  const api = {
+    commands: { register: (id, fn) => commands.set(id, fn) },
+    events: { on: (_, fn) => { switchTo = fn } },
+    host: { call: async (_, status) => { if (status) states.push(status) } }
+  }
+  register(api, async () => ({ page:'one', workspaceId:'a' }), async (_, server, page, url, notify) => {
+    prompts++
+    notify('login', 'ru')
+    return new Promise(resolve => { finish = resolve })
+  })
+  await switchTo({ context:{workspaceId:'a'} })
+  await commands.get('open')()
+  await commands.get('open')()
+  assert.equal(prompts, 1)
+  assert.equal(states.at(-1).text, 'π Войти')
+  await switchTo({ context:{workspaceId:'b'} })
+  finish('failed')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(states.at(-1).tone, 'neutral')
 })
